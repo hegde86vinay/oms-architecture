@@ -20,6 +20,7 @@
 10. [Architecture Pros and Cons](#10-architecture-pros-and-cons)
 11. [Observability & Operational Concerns](#11-observability--operational-concerns)
 12. [Decision Log](#12-decision-log)
+13. [Whiteboard & Diagram Tool Integration](#13-whiteboard--diagram-tool-integration)
 
 ---
 
@@ -100,31 +101,32 @@ Bounded contexts are derived from Domain-Driven Design. Each domain has:
 - An explicit public event contract
 - No direct calls to other domains' databases
 
-```
-┌────────────────────────────────────────────────────────────────┐
-│                     OMS BOUNDED CONTEXTS                        │
-│                                                                  │
-│  ┌─────────────┐  ┌────────────────┐  ┌──────────────────────┐ │
-│  │    ORDER     │  │   INVENTORY    │  │    FULFILLMENT/DOM   │ │
-│  │              │  │                │  │                      │ │
-│  │ Lifecycle SM │  │ ATP · Reserve  │  │ Routing · WMS · Ship │ │
-│  │ CQRS Write   │  │ Allocation     │  │ Wave Planning        │ │
-│  └─────────────┘  └────────────────┘  └──────────────────────┘ │
-│                                                                  │
-│  ┌─────────────┐  ┌────────────────┐  ┌──────────────────────┐ │
-│  │   PAYMENT    │  │    CATALOG     │  │     NOTIFICATION     │ │
-│  │              │  │                │  │                      │ │
-│  │ Auth·Capture │  │ Products·Price │  │ Email·SMS·Push       │ │
-│  │ Refunds·PCI  │  │ Promotions     │  │ Templates·Prefs      │ │
-│  └─────────────┘  └────────────────┘  └──────────────────────┘ │
-│                                                                  │
-│  ┌─────────────┐  ┌────────────────┐                           │
-│  │   RETURNS    │  │   CUSTOMER     │                           │
-│  │              │  │                │                           │
-│  │ RMA·Inspect  │  │ Profile·Loyalty│                           │
-│  │ Disposition  │  │ Address Book   │                           │
-│  └─────────────┘  └────────────────┘                           │
-└────────────────────────────────────────────────────────────────┘
+```mermaid
+graph LR
+    subgraph Core["⚙️ Core Order Flow"]
+        ORD["**ORDER**\nLifecycle · CQRS Write\nState Machine"]
+        INV["**INVENTORY**\nATP · Reservations\nAllocation"]
+        FUL["**FULFILLMENT / DOM**\nRouting · WMS · Ship\nWave Planning"]
+    end
+
+    subgraph Supporting["💳 Supporting Domains"]
+        PAY["**PAYMENT**\nAuth · Capture\nRefunds · PCI"]
+        CAT["**CATALOG**\nProducts · Pricing\nPromotions"]
+        NOT["**NOTIFICATION**\nEmail · SMS · Push\nTemplates · Prefs"]
+    end
+
+    subgraph Auxiliary["👤 Auxiliary Domains"]
+        RET["**RETURNS**\nRMA · Inspection\nDisposition"]
+        CUS["**CUSTOMER**\nProfile · Loyalty\nAddress Book"]
+    end
+
+    ORD -- "order.created" --> INV
+    ORD -- "order.confirmed" --> FUL
+    ORD -- "order.confirmed" --> PAY
+    INV -- "inventory.reserved" --> FUL
+    RET -- "refund trigger" --> PAY
+    ORD & INV & FUL & PAY & RET -- "events" --> NOT
+    CUS -. "profile ref" .-> ORD
 ```
 
 ### Domain Responsibility Matrix
@@ -233,35 +235,36 @@ Bounded contexts are derived from Domain-Driven Design. Each domain has:
 
 ### Order Lifecycle State Machine (Final State)
 
-```
-                    ┌──────────────┐
-         ┌─────────▶│   CREATED    │
-         │          └──────┬───────┘
-         │                 │ order.validated
-         │          ┌──────▼───────┐
-         │          │  VALIDATED   │──── order.validation_failed ────▶ REJECTED
-         │          └──────┬───────┘
-         │                 │ payment.authorized + inventory.reserved
-         │          ┌──────▼───────┐
-         │          │  CONFIRMED   │
-         │          └──────┬───────┘
-         │                 │ fulfillment.routed
-         │          ┌──────▼───────┐
-  order. │          │  IN_FULFIL   │
-  cancel │          │   MENT       │
-   (if   │          └──────┬───────┘
-  pre-   │                 │ shipment.dispatched
-  ship)  │          ┌──────▼───────┐
-         │          │  SHIPPED     │
-         │          └──────┬───────┘
-         │                 │ shipment.delivered
-         │          ┌──────▼───────┐
-         │          │  DELIVERED   │
-         │          └──────┬───────┘
-         │                 │ (30-day window passes / no return)
-         │          ┌──────▼───────┐
-         └────────  │    CLOSED    │
-                    └──────────────┘
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED : Customer submits order
+
+    CREATED --> VALIDATED : order.validated\n(fraud + rules pass)
+    CREATED --> REJECTED : order.validation_failed\n(fraud / credit fail)
+
+    VALIDATED --> CONFIRMED : payment.authorized\n+ inventory.reserved
+
+    CONFIRMED --> IN_FULFILLMENT : fulfillment.routed\n(DOM selects node)
+    CONFIRMED --> CANCELLED : order.cancelled\n(pre-fulfillment)
+
+    IN_FULFILLMENT --> SHIPPED : shipment.dispatched\n(carrier picks up)
+    IN_FULFILLMENT --> CANCELLED : order.cancelled\n(pre-dispatch)
+
+    SHIPPED --> DELIVERED : shipment.delivered\n(carrier confirms)
+    SHIPPED --> EXCEPTION : shipment.delivery_failed\n(failed attempt)
+
+    EXCEPTION --> SHIPPED : re-attempt delivery
+    EXCEPTION --> RETURNED : customer refuses / undeliverable
+
+    DELIVERED --> CLOSED : 30-day window expires\n(no open return)
+    DELIVERED --> RETURN_INITIATED : return.requested
+
+    RETURN_INITIATED --> CLOSED : refund.processed
+
+    CANCELLED --> [*]
+    REJECTED --> [*]
+    CLOSED --> [*]
+    RETURNED --> [*]
 ```
 
 ---
@@ -337,15 +340,35 @@ During migration, IBM Sterling and new microservices coexist. The **Strangler Fi
 
 The ACL is a dedicated adapter service that prevents the new domain model from being corrupted by Sterling's data model:
 
-```
-  Sterling                   ACL                        Kafka / New Services
-  ──────────────────────────────────────────────────────────────────────────
-  YFSOrderChangeEvent  ──▶  translate()  ──▶  order.created (new schema)
-  YFSInventoryChange   ──▶  translate()  ──▶  inventory.adjusted
-  YFSShipmentNotif     ──▶  translate()  ──▶  shipment.dispatched
+```mermaid
+sequenceDiagram
+    participant S as IBM Sterling OMS
+    participant ACL as Anti-Corruption Layer
+    participant K as Apache Kafka
+    participant SVC as New Microservices
 
-  New: inventory.reserved  ──▶  ACL calls Sterling Reserve API (until Phase 4)
-  New: order.confirmed     ──▶  ACL calls Sterling updateOrder API (until Phase 7)
+    Note over S,ACL: Sterling → New Services (outbound translation)
+    S->>ACL: YFSOrderChangeEvent (Sterling YFS format)
+    ACL->>ACL: translate() — YFS model → bounded context model
+    ACL->>K: order.created (new canonical schema)
+    K-->>SVC: Consumed by Notification, Inventory...
+
+    S->>ACL: YFSInventoryChange
+    ACL->>K: inventory.adjusted
+
+    S->>ACL: YFSShipmentNotification
+    ACL->>K: shipment.dispatched
+
+    Note over SVC,S: New Services → Sterling (inbound — until domain cutover)
+    SVC->>ACL: inventory.reserved (new event)
+    ACL->>S: Sterling Reserve Inventory API call
+    S-->>ACL: 200 OK
+
+    SVC->>ACL: order.confirmed (new event)
+    ACL->>S: Sterling updateOrder API call
+    S-->>ACL: 200 OK
+
+    Note over ACL: ACL is deleted after Phase 7 (Sterling decommission)
 ```
 
 **ACL Design Rules:**
@@ -360,22 +383,34 @@ The ACL is a dedicated adapter service that prevents the new domain model from b
 
 Each domain owns its database. No cross-domain JOINs. Cross-domain data needs go through events or explicit service API calls.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                  POLYGLOT PERSISTENCE MAP                        │
-│                                                                  │
-│  ORDER          ── PostgreSQL (write) + Read replica + Redis    │
-│  INVENTORY      ── Redis (ATP/reserve) + PostgreSQL (SoT)       │
-│  FULFILLMENT    ── PostgreSQL + Redis (rule cache)              │
-│  PAYMENT        ── PostgreSQL (PCI-isolated)                    │
-│  CATALOG        ── MongoDB + Elasticsearch                      │
-│  CUSTOMER       ── PostgreSQL + Redis (session)                 │
-│  NOTIFICATION   ── PostgreSQL or DynamoDB                       │
-│  RETURNS        ── PostgreSQL                                   │
-│  ORDER SEARCH   ── OpenSearch / Elasticsearch                   │
-│  ANALYTICS      ── ClickHouse or AWS Redshift                   │
-│  EVENT BUS      ── Apache Kafka (5 brokers, RF=3)               │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+graph LR
+    ORD[Order Service] --> PG1[("PostgreSQL\nACID · Outbox\n(write)")]
+    ORD --> RD1[("Redis\nHot order cache")]
+
+    INV[Inventory Service] --> RD2[("Redis\nATP · Reservations\nsub-ms reads")]
+    INV --> PG2[("PostgreSQL\nSource of Truth")]
+
+    FUL[Fulfillment Service] --> PG3[("PostgreSQL\nRouting state\nRule versions")]
+    FUL --> RD3[("Redis\nRule eval cache")]
+
+    PAY[Payment Service] --> PG4[("PostgreSQL PCI\nIsolated network\nACID · idempotent")]
+
+    CAT[Catalog Service] --> MDB[("MongoDB\nFlexible schema\nProduct attributes")]
+    CAT --> ES1[("Elasticsearch\nFull-text search\nFaceted filters")]
+    CAT --> RD4[("Redis\nTop 10k PDPs\n5-min TTL")]
+
+    CUS[Customer Service] --> PG5[("PostgreSQL\nLoyalty · GDPR")]
+    CUS --> RD5[("Redis\nSession cache")]
+
+    NOT[Notification Service] --> DB6[("PostgreSQL\nor DynamoDB\nTemplates · Prefs")]
+
+    RET[Returns Service] --> PG7[("PostgreSQL\nRMA lifecycle")]
+
+    QS[Order Query Service] --> PG8[("PostgreSQL\nRead replica")]
+    QS --> ES2[("OpenSearch\nOrder history\nFull-text search")]
+
+    KFK[("Apache Kafka\n5 brokers RF=3\n7-day retention")] --> CH[("ClickHouse\nAnalytics DWH\nColumnar")]
 ```
 
 ### Detailed Rationale by Domain
@@ -514,66 +549,132 @@ Payload includes: `eventId` (UUID), `correlationId` (traceId), `timestamp`, `sch
 
 No central coordinator. Each service reacts to events and publishes success/failure.
 
-```
-Order Service                Inventory Service           Payment Service
-──────────────               ─────────────────           ───────────────
-order.created ──────────────▶ reserve stock
-                              inventory.reserved ────────▶ authorize payment
-                                                           payment.authorized
-                                                           │
-                              ◀─────────────────────────── payment.authorized
-                              (confirm allocation)
-                              inventory.allocated
-                              │
-Order Service ◀───────────── inventory.allocated
-order.confirmed ─────────────▶ Fulfillment Service
-                               fulfillment.routed
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Customer
+    participant OS as Order Service
+    participant INV as Inventory Service
+    participant PAY as Payment Service
+    participant FUL as Fulfillment Service
+    participant N as Notification Service
 
-══════ FAILURE PATHS ══════
+    C->>OS: Place Order (items, payment method)
+    OS->>OS: Validate (fraud check, credit limit, rules)
+    OS-->>INV: order.created → reserve stock?
+    INV->>INV: Redis Lua atomic reserve (sub-ms)
 
-              inventory.allocation_failed
-              │
-Order Service ◀─ order.cancelled (reason: no_stock)
-              └─▶ Notification: "Item out of stock"
-
-                              payment.failed
-                              │
-              inventory ◀───── order.cancelled (payment_failed)
-              reservation_released
-              │
-Order Service ◀─ order.cancelled
-              └─▶ Notification: "Payment declined"
+    alt Stock available
+        INV-->>PAY: inventory.reserved → authorize payment?
+        PAY->>PAY: PSP authorization call
+        alt Payment authorized
+            PAY-->>OS: payment.authorized
+            OS->>OS: Transition → CONFIRMED
+            OS-->>FUL: order.confirmed → route fulfillment
+            FUL->>FUL: DOM routing decision (DC / store / 3PL)
+            FUL-->>N: fulfillment.routed
+            N->>C: ✅ "Order confirmed — ships from [node]"
+        else Payment declined
+            PAY-->>OS: payment.failed
+            OS-->>INV: order.cancelled (payment_failed)
+            INV->>INV: Release reservation
+            OS-->>N: order.cancelled
+            N->>C: ❌ "Payment declined — please retry"
+        end
+    else No stock in network
+        INV-->>OS: inventory.allocation_failed
+        OS->>OS: Transition → CANCELLED
+        OS-->>N: order.cancelled (no_stock)
+        N->>C: ❌ "Item out of stock — order not placed"
+    end
 ```
 
 ### 8.2 Order Cancellation — Compensation Chain
 
-```
-Customer requests cancel
-│
-▼
-Order Service: order.cancelled
-│
-├──▶ Inventory Service: inventory.reservation_released
-├──▶ Payment Service:   payment.authorization_voided (if pre-capture)
-│                       payment.refunded (if post-capture)
-├──▶ Fulfillment Service: fulfillment.cancelled (if pre-dispatch)
-└──▶ Notification Service: "Your order has been cancelled"
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Customer
+    participant OS as Order Service
+    participant INV as Inventory Service
+    participant PAY as Payment Service
+    participant FUL as Fulfillment Service
+    participant N as Notification Service
+
+    C->>OS: Cancel Order (orderId)
+    OS->>OS: Validate cancellable state\n(not yet dispatched)
+
+    par Compensation — parallel fan-out
+        OS-->>INV: order.cancelled
+        INV->>INV: Release reservation
+        INV-->>OS: inventory.reservation_released
+    and
+        OS-->>PAY: order.cancelled
+        alt Pre-capture (auth hold only)
+            PAY->>PAY: Void authorization hold
+            PAY-->>OS: payment.authorization_voided
+        else Post-capture (already charged)
+            PAY->>PAY: Issue refund via PSP
+            PAY-->>OS: payment.refunded
+            PAY-->>N: payment.refunded
+            N->>C: 💰 "Refund of $X initiated (3–5 days)"
+        end
+    and
+        OS-->>FUL: order.cancelled
+        alt Pre-dispatch (not yet shipped)
+            FUL->>FUL: Cancel pick wave
+            FUL-->>OS: fulfillment.cancelled
+        else Already dispatched
+            FUL-->>OS: cancellation_rejected\n(too late — initiate return)
+        end
+    end
+
+    OS-->>N: order.cancelled
+    N->>C: ✅ "Your order has been cancelled"
 ```
 
 ### 8.3 Returns — Orchestration Saga
 
 Complex resolution logic uses a central orchestrator (simpler to audit):
 
-```
-Returns Orchestrator
-├── Step 1: return.authorized → generate RMA + shipping label
-├── Step 2: Await return.received (webhook from WMS)
-├── Step 3: Await return.inspected (condition from WMS)
-├── Decision:
-│     ├── Approved → trigger payment.refund + inventory.restock
-│     ├── Rejected → notify customer, return to sender
-│     └── Partial  → partial refund + dispose damaged items
-└── Step 4: refund.processed → notify customer, close return
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Customer
+    participant ORCH as Returns Orchestrator
+    participant WMS as Warehouse (WMS)
+    participant PAY as Payment Service
+    participant INV as Inventory Service
+    participant N as Notification Service
+
+    C->>ORCH: Request Return (orderId, items, reason)
+    ORCH->>ORCH: Validate eligibility\n(30-day window, order closed)
+    ORCH-->>N: return.authorized
+    N->>C: 📦 RMA number + prepaid return label
+
+    WMS->>ORCH: return.received (package arrived at DC)
+    WMS->>ORCH: return.inspected (condition assessment)
+
+    alt Approved — Good Condition
+        ORCH->>PAY: Trigger full refund
+        PAY-->>ORCH: payment.refunded
+        ORCH->>INV: Restock item (saleable)
+        INV-->>ORCH: inventory.restocked
+        ORCH-->>N: refund.processed (full)
+        N->>C: ✅ "Full refund of $X processed"
+
+    else Partial — Damaged / Opened
+        ORCH->>PAY: Trigger partial refund (restocking fee deducted)
+        PAY-->>ORCH: payment.refunded (partial)
+        ORCH->>WMS: Liquidate / dispose damaged item
+        ORCH-->>N: refund.processed (partial)
+        N->>C: ⚠️ "Partial refund of $Y (restocking fee applied)"
+
+    else Rejected — Policy violation / fraud
+        ORCH->>WMS: Return to sender
+        ORCH-->>N: return.rejected
+        N->>C: ❌ "Return rejected — item being returned to you"
+    end
 ```
 
 ### 8.4 Idempotency Requirements
@@ -597,6 +698,48 @@ END IF
 ---
 
 ## 9. Strangler Fig Migration Plan
+
+### Migration Timeline Overview
+
+```mermaid
+gantt
+    title Strangler Fig Migration — IBM Sterling → Microservices (24 months)
+    dateFormat YYYY-MM
+    axisFormat %b %Y
+
+    section 🏗️ Prerequisites
+        API Gateway + Kafka Cluster Setup       :p0a, 2026-03, 3w
+        ACL Skeleton + Schema Registry          :p0b, 2026-03, 3w
+        Jaeger Tracing + Consumer Lag Monitors  :p0c, 2026-03, 3w
+
+    section ✅ Phase 1 — Low Risk
+        Notification Service                    :p1, 2026-04, 2M
+
+    section ✅ Phase 2 — Low Risk
+        Order Query / Read Side + OpenSearch    :p2, 2026-05, 2M
+
+    section ✅ Phase 3 — Low Risk
+        Catalog Service (MongoDB + Elastic)     :p3, 2026-06, 2M
+
+    section 🟡 Phase 4 — Medium Risk
+        Inventory Shadow Mode                   :p4a, 2026-08, 5w
+        Inventory Canary Ramp 10→100%           :p4b, 2026-09, 5w
+        Inventory Full Cutover                  :p4c, 2026-10, 3w
+
+    section 🟡 Phase 5 — Medium Risk
+        Payment Service + PSP Migration         :p5, 2026-11, 3M
+
+    section 🔴 Phase 6 — High Risk
+        Fulfillment DOM Rebuild                 :p6a, 2027-02, 2M
+        Fulfillment Shadow Mode (mandatory)     :p6b, 2027-04, 5w
+        Fulfillment Canary by DC Region         :p6c, 2027-05, 3M
+
+    section 🔴 Phase 7 — Final Extraction
+        Order Write Service Shadow              :p7a, 2027-08, 2M
+        eCommerce Channel Cutover               :p7b, 2027-10, 2M
+        Store + B2B Channel Cutover             :p7c, 2027-12, 2M
+        Sterling Decommission + Oracle Archive  :milestone, 2028-02, 0M
+```
 
 ### Pre-Migration Prerequisites (Weeks 1–4)
 
@@ -871,6 +1014,105 @@ Every phase has a rollback that takes effect in < 5 minutes:
 | Extract Notifications first | Zero risk, proves Kafka infra | Extract Order first | Order is highest risk; build confidence on low-risk domain first |
 | Outbox pattern for event publishing | Prevents dual-write lost events | Kafka transactional API | Simpler to operate; works with any PostgreSQL setup |
 | ClickHouse for Analytics | Columnar, sub-second aggregation on billions of rows | Redshift | Open source; lower cost; faster for OLAP workloads |
+
+---
+
+---
+
+## 13. Whiteboard & Diagram Tool Integration
+
+All Mermaid diagrams in this file render **natively on GitHub** — no plugins needed. Below is a guide for importing them into whiteboard and diagramming tools used by broader teams.
+
+### Diagram Inventory (this file)
+
+| Section | Diagram Type | Mermaid Block |
+|---------|-------------|---------------|
+| §3 Domain Decomposition | `graph LR` | Bounded context map with event flows |
+| §4 Order State Machine | `stateDiagram-v2` | Full order lifecycle with exception states |
+| §5 ACL Translation | `sequenceDiagram` | Sterling ↔ ACL ↔ Kafka message translation |
+| §6 Polyglot Persistence | `graph LR` | Service → database assignments |
+| §8.1 Order Placement Saga | `sequenceDiagram` | Happy path + stock/payment failure paths |
+| §8.2 Cancellation Compensation | `sequenceDiagram` | Parallel fan-out with pre/post-capture branching |
+| §8.3 Returns Orchestration | `sequenceDiagram` | Full/partial/rejected resolution paths |
+| §9 Migration Timeline | `gantt` | 24-month 7-phase strangler fig roadmap |
+
+### Tool Integration Matrix
+
+| Tool | Mermaid | draw.io XML | PlantUML | SVG / PNG |
+|------|:-------:|:-----------:|:--------:|:---------:|
+| **GitHub** (this repo) | ✅ native render | ❌ | ❌ | ✅ |
+| **Miro** | ✅ Marketplace app | ✅ Marketplace app | ❌ | ✅ drag-drop |
+| **Notion** | ✅ native render | ❌ | ❌ | ✅ |
+| **Confluence** | ❌ (plugin req.) | ❌ | ✅ native plugin | ✅ |
+| **FigJam** | ✅ plugin | ❌ | ❌ | ✅ |
+| **Lucidchart** | ❌ | ✅ import | ❌ | ✅ |
+| **Whimsical** | ✅ import | ❌ | ❌ | ✅ |
+| **GitLab / Bitbucket** | ✅ native render | ❌ | ❌ | ✅ |
+
+### Using Mermaid in Miro
+
+1. Open your Miro board
+2. **Apps** → search **"Mermaid"** → install from Miro Marketplace
+3. Click **+** → Mermaid → paste any code block from this file → click **Create**
+4. The diagram renders as an editable Miro object — drag, resize, annotate freely
+
+> **Tip**: Each Mermaid block in this file can be pasted independently. Start with §8.1 (Order Placement Saga) for stakeholder walkthroughs and §9 (Gantt) for roadmap planning.
+
+### Using draw.io for Complex Architecture Diagrams
+
+The large box diagrams in §4 (Target Architecture) and §5 (Interim Architecture) are intentionally kept as ASCII — they are best recreated in **draw.io** for full whiteboard fidelity.
+
+**Steps:**
+1. Go to [draw.io](https://app.diagrams.net) (free, no account required)
+2. Recreate the architecture using the **AWS / GCP shape libraries** (built-in)
+3. **File → Save as XML** → commit the `.drawio` file to this repo alongside `ARCHITECTURE.md`
+4. **Miro**: Install "draw.io" app from Miro Marketplace → open the `.drawio` XML file directly in Miro
+
+**VS Code**: Install the [draw.io integration extension](https://marketplace.visualstudio.com/items?itemName=hediet.vscode-drawio) — `.drawio` files render inline in VS Code.
+
+### PlantUML — For Confluence Teams
+
+If your team uses Confluence, PlantUML is the native format (via the PlantUML macro plugin). The sequence diagrams in §8 map directly to PlantUML `@startuml` format.
+
+**Example — §8.1 Order Placement in PlantUML:**
+```plantuml
+@startuml
+actor Customer
+participant "Order Service" as OS
+participant "Inventory Service" as INV
+participant "Payment Service" as PAY
+
+Customer -> OS: Place Order
+OS -> INV: order.created
+INV -> PAY: inventory.reserved
+PAY -> OS: payment.authorized
+OS -> Customer: order.confirmed
+@enduml
+```
+
+To generate all PlantUML equivalents, a `/diagrams/plantuml/` folder can be added to this repo.
+
+### Structurizr DSL — For C4 Model Governance
+
+For enterprise architecture governance using the **C4 model** (Context → Container → Component → Code):
+
+1. Write the system in [Structurizr DSL](https://structurizr.com/dsl)
+2. Free workspace at [structurizr.com](https://structurizr.com)
+3. Structurizr exports to: **Mermaid, PlantUML, Graphviz, draw.io XML**
+4. Recommended for: system-of-record architecture diagrams, ADR governance, multi-team alignment
+
+**Recommended C4 scoping for this OMS:**
+- **L1 System Context**: OMS + external actors (Customer, PSP, WMS, Carrier, Sterling)
+- **L2 Container**: 8 microservices + Kafka + databases
+- **L3 Component** (per service): Order Service internals (Saga coordinator, Outbox publisher, State machine)
+
+### Excalidraw — For Exec Presentations
+
+For hand-drawn, whiteboard-style visuals (great for exec reviews and team kick-offs):
+
+1. Install [Excalidraw VS Code extension](https://marketplace.visualstudio.com/items?itemName=pomdtr.excalidraw-editor)
+2. Create `.excalidraw` files alongside this doc
+3. Export → **SVG or PNG** → embed in slides or drag into Miro / FigJam
 
 ---
 
